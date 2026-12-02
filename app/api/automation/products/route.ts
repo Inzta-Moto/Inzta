@@ -2,21 +2,24 @@ import { NextResponse } from 'next/server';
 import { getAdminDb } from '@/lib/firebaseAdmin';
 import { allowAutomationRequest, requireAutomationToken } from '@/lib/automation-auth';
 import { revalidateProductPaths } from '@/lib/revalidate';
+import { CROP_TOP_SLUGS } from '@/lib/v2/product-copy';
 import {
   MAX_PRODUCT_BODY_BYTES,
   changedFields,
   currentTextValues,
+  imageFieldsOf,
   parseProductPatchBody,
   versionOf,
-  type ProductTextField,
+  type ProductPatchField,
   type ProductTextPatch,
   type ProductTextValues,
 } from '@/lib/product-automation';
 
 // F-023 (ADR-0033): `node scripts/update-produk.mjs` in inzta-hq updates the name, description, and motor categories
-// of existing products here. One request carries every product of a run and is written in one Firestore batch, so a
-// run is applied completely or not at all. A dry run (the default) only reads and returns the stored values.
-// Nothing here creates or deletes a product, or touches price, stock, variants, photos, or status.
+// of existing products here; F-034 adds the product photo list (`node scripts/foto-web.mjs`). One request carries
+// every product of a run and is written in one Firestore batch, so a run is applied completely or not at all. A dry
+// run (the default) only reads and returns the stored values. Nothing here creates or deletes a product, or touches
+// price, stock, variants (or their photos), or status.
 export const dynamic = 'force-dynamic';
 
 const tooLarge = () =>
@@ -65,7 +68,7 @@ export async function PATCH(request: Request) {
       version: string | null;
       isActive: boolean;
       current: ProductTextValues;
-      changes: ProductTextField[];
+      changes: ProductPatchField[];
     }[] = items.map((patch, i) => {
       const data = snaps[i].data() as Record<string, any> | undefined;
       const current = currentTextValues(data);
@@ -96,6 +99,9 @@ export async function PATCH(request: Request) {
       isActive: r.isActive,
       changes: r.changes,
       current: r.current,
+      // F-034: the site crops the bottom of the first photo of these products (F-016 D5); the script warns, because a
+      // new main photo would be cropped too until the slug leaves the list.
+      ...(r.patch.images ? { cropTop: CROP_TOP_SLUGS.includes(r.patch.slug) } : {}),
     }));
     if (dryRun) return NextResponse.json({ status: 'success', dryRun: true, items: summary });
 
@@ -105,7 +111,10 @@ export async function PATCH(request: Request) {
       const batch = db.batch();
       for (const r of toWrite) {
         const fields: Record<string, unknown> = { updatedAt: now };
-        for (const f of r.changes) fields[f] = r.patch[f];
+        for (const f of r.changes) {
+          if (f === 'images') Object.assign(fields, imageFieldsOf(r.patch.images!));
+          else fields[f] = r.patch[f];
+        }
         // Same guard as the article editor (unchangedSince): the batch fails if any product was saved after the read.
         if (r.updateTime) batch.update(r.ref, fields, { lastUpdateTime: r.updateTime as any });
         else batch.update(r.ref, fields);
