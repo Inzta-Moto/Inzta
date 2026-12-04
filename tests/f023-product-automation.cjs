@@ -205,8 +205,8 @@ const writeRaw = (items) => ({ dryRun: false, items });
     const items = Array.from({ length: 51 }, (_, i) => ({ slug: `p-${i}`, description: 'x' }));
     await bad(write(items), /maksimal 50/);
   });
-  for (const field of ['price', 'stock', 'variants', 'images', 'isActive', 'category', 'features', 'badge', 'createdAt', 'updatedAt']) {
-    await check(`item field "${field}" is refused (only name, description, kategoriMotor)`, async () => {
+  for (const field of ['price', 'stock', 'variants', 'imageUrl', 'isActive', 'category', 'features', 'badge', 'createdAt', 'updatedAt']) {
+    await check(`item field "${field}" is refused (only name, description, kategoriMotor, images)`, async () => {
       await bad(write([tourmax({ [field]: field === 'variants' ? [] : 1 })]), new RegExp(`${field}: field tidak boleh diubah`));
     });
   }
@@ -235,7 +235,9 @@ const writeRaw = (items) => ({ dryRun: false, items });
     const item = r.json.items[0];
     assert.strictEqual(item.slug, 'tail-bag-inzta-tourmax-30');
     assert.strictEqual(item.isActive, true);
-    assert.deepStrictEqual(item.current, { name: TOURMAX.name, description: TOURMAX.description, kategoriMotor: ['matic'] });
+    assert.deepStrictEqual(item.current, { name: TOURMAX.name, description: TOURMAX.description, kategoriMotor: ['matic'], images: TOURMAX.images, imageUrl: null });
+    // cropTop is only reported for items that send photos (F-034).
+    assert.strictEqual('cropTop' in item, false);
     assert.deepStrictEqual(item.changes, ['description', 'kategoriMotor']);
     assert.match(item.version, /^\d+\.\d{9}$/);
     assert.strictEqual(counters.writes, 0);
@@ -396,6 +398,116 @@ const writeRaw = (items) => ({ dryRun: false, items });
   await check('kategoriMotor is stored in D1 order (matic, adventure, retro, trail, sport)', async () => {
     const p = rules.parseProductPatchBody({ items: [{ slug: 'a', kategoriMotor: ['sport', 'matic', 'trail'] }] });
     assert.deepStrictEqual(p.items[0].kategoriMotor, ['matic', 'trail', 'sport']);
+  });
+
+  // ── F-034: product photo list ──────────────────────────────────────────────
+  const CLD = 'https://res.cloudinary.com/dukddlp0b/image/upload/v1764900000/';
+  const photos = (n, prefix = 'z10') => Array.from({ length: n }, (_, i) => `${CLD}${prefix}-0${i + 1}.jpg`);
+  const SIDES = {
+    name: 'Side bag XSR', slug: 'side-bage-motor-inzta-oke', description: 'Lama', productType: 'variable', isActive: true,
+    images: [`${CLD}lama-a.jpg`, `${CLD}lama-b.jpg`], imageUrl: `${CLD}lama-a.jpg`, jualPerSisi: true,
+    attributes: [{ id: 'sisi', name: 'Sisi', values: ['Kiri', 'Kanan'] }],
+    variants: [
+      { variationId: 'kiri', attributes: { Sisi: 'Kiri' }, price: 1, stock: 1, images: [`${CLD}kiri.jpg`], isActive: true },
+      { variationId: 'kanan', attributes: { Sisi: 'Kanan' }, price: 1, stock: 1, images: [`${CLD}kanan.jpg`], isActive: true },
+    ],
+  };
+  const seedSides = () => { docs.set('products/side-bage-motor-inzta-oke', JSON.parse(JSON.stringify(SIDES))); bump('products/side-bage-motor-inzta-oke'); };
+
+  await check('F-034 isProductPhotoUrl: only canonical delivery URLs of the site cloud', async () => {
+    assert.strictEqual(rules.isProductPhotoUrl(`${CLD}a.jpg`), true);
+    assert.strictEqual(rules.isProductPhotoUrl(`${CLD}folder/a b.jpg`), false, 'unencoded space is not canonical');
+    for (const bad of [
+      'http://res.cloudinary.com/dukddlp0b/image/upload/a.jpg',
+      'https://res.cloudinary.com/lain/image/upload/a.jpg',
+      'https://res.cloudinary.com/dukddlp0b/video/upload/a.mp4',
+      'https://res.cloudinary.com/dukddlp0b/image/upload/',
+      'https://res.cloudinary.com/dukddlp0b/image/upload/../../lain/image/upload/a.jpg',
+      `${CLD}a.jpg?x=1`, `${CLD}a.jpg#x`, 'https://u:p@res.cloudinary.com/dukddlp0b/image/upload/a.jpg',
+      'https://res.cloudinary.com.evil.test/dukddlp0b/image/upload/a.jpg', 'javascript:alert(1)', 5, null,
+    ]) assert.strictEqual(rules.isProductPhotoUrl(bad), false, String(bad));
+  });
+  await check('F-034 images validation: empty, not a list, over 10, foreign host, duplicate -> 400 before any read', async () => {
+    const slug = 'tail-bag-inzta-tourmax-30';
+    await bad(write([{ slug, images: [] }]), /images: minimal satu foto/);
+    await bad(write([{ slug, images: `${CLD}a.jpg` }]), /images: minimal satu foto/);
+    await bad(write([{ slug, images: photos(11) }]), /images: Maksimal 10 foto/);
+    await bad(write([{ slug, images: [`${CLD}a.jpg`, 'https://example.com/b.jpg'] }]), /images\[1\]: harus URL https:\/\/res\.cloudinary\.com\/dukddlp0b\/image\/upload\//);
+    await bad(write([{ slug, images: [`${CLD}a.jpg`, `${CLD}a.jpg`] }]), /sama dua kali/);
+    await bad(write([{ slug, images: [`${CLD}a.jpg`, ''] }]), /images: Daftar foto produk tidak valid/);
+  });
+  await check('F-034 dry run with images: current list and imageUrl, change detected, cropTop reported, nothing written', async () => {
+    seedSides();
+    const r = await call({ items: [{ slug: 'side-bage-motor-inzta-oke', images: photos(7) }, { slug: 'tail-bag-inzta-tourmax-30', images: photos(2, 'tm') }] });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    const [z, t] = r.json.items;
+    assert.deepStrictEqual(z.current.images, SIDES.images);
+    assert.strictEqual(z.current.imageUrl, SIDES.imageUrl);
+    assert.deepStrictEqual(z.changes, ['images']);
+    assert.strictEqual(z.cropTop, true);
+    assert.strictEqual(t.cropTop, false);
+    assert.strictEqual(counters.writes, 0);
+  });
+  await check('F-034 write: images replaced in order, imageUrl = first photo, variants and their photos untouched', async () => {
+    seedSides();
+    const r = await call(write([{ slug: 'side-bage-motor-inzta-oke', images: photos(7) }]));
+    assert.strictEqual(r.status, 200, JSON.stringify(r.json));
+    assert.deepStrictEqual(r.json.updated, ['side-bage-motor-inzta-oke']);
+    const after = stored('side-bage-motor-inzta-oke');
+    assert.deepStrictEqual(after.images, photos(7));
+    assert.strictEqual(after.imageUrl, photos(7)[0]);
+    const { images, imageUrl, updatedAt, ...rest } = after;
+    const { images: i0, imageUrl: u0, ...rest0 } = SIDES;
+    assert.deepStrictEqual(rest, rest0);
+    // The response keeps the old list for the script's backup and rollback.
+    assert.deepStrictEqual(r.json.items[0].current.images, SIDES.images);
+    assert.ok(revalidated.includes('/produk/[slug]') && revalidated.includes('/'));
+  });
+  await check('F-034 photos and text in one item are written together; same list again is unchanged', async () => {
+    const r = await call(write([tourmax({ images: photos(3, 'tm') })]));
+    assert.deepStrictEqual(r.json.items[0].changes, ['description', 'kategoriMotor', 'images']);
+    assert.deepStrictEqual(stored('tail-bag-inzta-tourmax-30').images, photos(3, 'tm'));
+    assert.strictEqual(stored('tail-bag-inzta-tourmax-30').imageUrl, photos(3, 'tm')[0]);
+    const again = await call(write([{ slug: 'tail-bag-inzta-tourmax-30', images: photos(3, 'tm') }]));
+    assert.deepStrictEqual(again.json.unchanged, ['tail-bag-inzta-tourmax-30']);
+  });
+  await check('F-034 changedFields: order change, missing list, and a stale imageUrl count as a change', async () => {
+    const base = { name: '', description: '', kategoriMotor: null };
+    const [a, b] = photos(2);
+    assert.deepStrictEqual(rules.changedFields({ slug: 's', images: [a, b] }, { ...base, images: [a, b], imageUrl: a }), []);
+    assert.deepStrictEqual(rules.changedFields({ slug: 's', images: [b, a] }, { ...base, images: [a, b], imageUrl: a }), ['images']);
+    assert.deepStrictEqual(rules.changedFields({ slug: 's', images: [a] }, { ...base, images: null, imageUrl: a }), ['images']);
+    assert.deepStrictEqual(rules.changedFields({ slug: 's', images: [a, b] }, { ...base, images: [a, b], imageUrl: null }), ['images']);
+    assert.deepStrictEqual(rules.imageFieldsOf([a, b]), { images: [a, b], imageUrl: a });
+  });
+  await check('F-034 currentTextValues: legacy product with imageUrl only, non-string entries dropped', async () => {
+    const v = rules.currentTextValues({ imageUrl: `${CLD}x.jpg`, images: [`${CLD}y.jpg`, 7] });
+    assert.deepStrictEqual(v.images, [`${CLD}y.jpg`]);
+    assert.strictEqual(v.imageUrl, `${CLD}x.jpg`);
+    assert.strictEqual(rules.currentTextValues({}).images, null);
+    assert.strictEqual(rules.currentTextValues({ imageUrl: '' }).imageUrl, null);
+  });
+  await check('F-034 a photo write is still bound to expectedVersion (stale -> 409, nothing written)', async () => {
+    seedSides();
+    const preview = await call({ items: [{ slug: 'side-bage-motor-inzta-oke', images: photos(7) }] });
+    docs.set('products/side-bage-motor-inzta-oke', { ...stored('side-bage-motor-inzta-oke'), stock: 9 }); bump('products/side-bage-motor-inzta-oke');
+    const r = await call(write([{ slug: 'side-bage-motor-inzta-oke', images: photos(7), expectedVersion: preview.json.items[0].version }]));
+    assert.strictEqual(r.status, 409);
+    assert.deepStrictEqual(stored('side-bage-motor-inzta-oke').images, SIDES.images);
+  });
+  await check('F-034 a photo write without expectedVersion -> 400 before any read', async () => {
+    await bad(writeRaw([{ slug: 'side-bage-motor-inzta-oke', images: photos(7) }]), /expectedVersion: wajib/);
+  });
+  await check('F-034 product page gallery and cards read the new first photo (galleryImages, home card)', async () => {
+    seedSides();
+    await call(write([{ slug: 'side-bage-motor-inzta-oke', images: photos(7) }]));
+    const view = require(path.join(ROOT, 'components/v2/product/product-view.ts'));
+    const p = { id: 'side-bage-motor-inzta-oke', ...stored('side-bage-motor-inzta-oke') };
+    const gallery = view.galleryImages(p);
+    assert.deepStrictEqual(gallery.slice(0, 7), photos(7));
+    // Variant photos still follow the product photos (S3.2); side-sold products show them as separate tiles.
+    assert.deepStrictEqual(gallery.slice(7), [`${CLD}kiri.jpg`, `${CLD}kanan.jpg`]);
+    assert.deepStrictEqual(view.galleryImages(p, false), photos(7));
   });
 
   const failed = results.filter(r => r[0] === 'FAIL');
